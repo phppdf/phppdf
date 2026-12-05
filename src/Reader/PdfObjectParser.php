@@ -24,8 +24,10 @@ use PhpPdf\Reader\Exception\PdfReadException;
  *
  * Produces standard PdfObject instances (the same types used during writing),
  * so parsed documents can be re-serialized or merged with new content.
- * Stream data is decoded eagerly using the /Filter chain so the stored bytes
- * are always raw (uncompressed) and the serializer can re-apply compression.
+ * Stream data is decoded eagerly using the /Filter chain so the serializer
+ * can re-apply compression. Decoding stops at the first filter the parser
+ * cannot decode (such as DCTDecode): that filter and the ones after it stay
+ * in the dictionary, with their /DecodeParms, and the bytes stay encoded.
  */
 final class PdfObjectParser
 {
@@ -206,8 +208,9 @@ final class PdfObjectParser
             );
         }
 
-        $decoded = $this->decodeStreamData($rawData, $dict);
-        $cleanDict = $this->stripStreamFilters($dict);
+        $chain = $this->getFilterChain($dict);
+        [$decoded, $decodedCount] = $this->decodeStreamData($rawData, $chain);
+        $cleanDict = $this->stripStreamFilters($dict, array_slice($chain, $decodedCount));
 
         return new PdfStream($cleanDict, new PdfRawStreamData($decoded));
     }
@@ -254,36 +257,62 @@ final class PdfObjectParser
         return $data;
     }
 
-    private function decodeStreamData(string $data, PdfDictionary $dict): string
+    /**
+     * Pairs every filter of the stream with its decode parameters. /DecodeParms
+     * is a dictionary for a single filter, or an array that runs parallel to
+     * the filter array.
+     *
+     * @return list<array{PdfObject, ?PdfObject}>
+     */
+    private function getFilterChain(PdfDictionary $dict): array
     {
         $filter = $this->getDictEntry($dict, 'Filter');
         if ($filter === null) {
-            return $data;
+            return [];
         }
 
         $filters = $filter instanceof PdfArray ? $filter->getItems() : [$filter];
-
-        // /DecodeParms holds one entry per filter: a dictionary for a single
-        // filter, or an array that runs parallel to the filter array.
         $parms = $this->getDictEntry($dict, 'DecodeParms');
         $parmsPerFilter = $parms instanceof PdfArray ? $parms->getItems() : [$parms];
 
-        foreach ($filters as $index => $f) {
-            if (!$f instanceof PdfName) {
-                continue;
-            }
-            $data = $this->applyFilter($data, $f->getValue());
+        $chain = [];
+        foreach (array_values($filters) as $index => $f) {
+            $chain[] = [$f, $parmsPerFilter[$index] ?? null];
+        }
 
-            $filterParms = $parmsPerFilter[$index] ?? null;
+        return $chain;
+    }
+
+    /**
+     * Decodes the filters of the chain in order, up to the first one the
+     * parser does not support.
+     *
+     * @param list<array{PdfObject, ?PdfObject}> $chain
+     * @return array{string, int} the data and the number of filters decoded
+     */
+    private function decodeStreamData(string $data, array $chain): array
+    {
+        foreach ($chain as $index => [$f, $filterParms]) {
+            if (!$f instanceof PdfName) {
+                return [$data, $index];
+            }
+
+            $decoded = $this->applyFilter($data, $f->getValue());
+            if ($decoded === null) {
+                return [$data, $index];
+            }
+
+            $data = $decoded;
             if ($f->getValue() === 'FlateDecode' && $filterParms instanceof PdfDictionary) {
                 $data = (new PdfPredictorDecoder())->decode($data, $filterParms);
             }
         }
 
-        return $data;
+        return [$data, count($chain)];
     }
 
-    private function applyFilter(string $data, string $filterName): string
+    /** Returns null when the parser does not support the filter. */
+    private function applyFilter(string $data, string $filterName): ?string
     {
         switch ($filterName) {
             case 'FlateDecode':
@@ -309,8 +338,7 @@ final class PdfObjectParser
                 return $this->decodeAscii85($data);
 
             default:
-                // Unknown or unsupported filter: return as-is and let the caller decide.
-                return $data;
+                return null;
         }
     }
 
@@ -353,14 +381,38 @@ final class PdfObjectParser
         return $result;
     }
 
-    private function stripStreamFilters(PdfDictionary $dict): PdfDictionary
+    /**
+     * Removes /Length and the filters that were decoded. The filters that were
+     * not decoded stay, with their decode parameters, since the bytes are still
+     * encoded with them.
+     *
+     * @param list<array{PdfObject, ?PdfObject}> $remaining
+     */
+    private function stripStreamFilters(PdfDictionary $dict, array $remaining): PdfDictionary
     {
-        $strip = ['Filter', 'DecodeParms', 'Length'];
-        $entries = array_filter(
-            $dict->getEntries(),
-            static fn ($value, $key) => !in_array($key, $strip, true),
-            ARRAY_FILTER_USE_BOTH,
-        );
+        $entries = $dict->getEntries();
+        unset($entries['Filter'], $entries['DecodeParms'], $entries['Length']);
+
+        if ($remaining === []) {
+            return new PdfDictionary($entries);
+        }
+
+        $filters = array_column($remaining, 0);
+        $parms = array_map(static fn (?PdfObject $p) => $p ?? new PdfNull(), array_column($remaining, 1));
+        $hasParms = array_filter($parms, static fn (PdfObject $p) => !$p instanceof PdfNull) !== [];
+
+        if (count($remaining) === 1) {
+            $entries['Filter'] = $filters[0];
+            if ($hasParms) {
+                $entries['DecodeParms'] = $parms[0];
+            }
+        } else {
+            $entries['Filter'] = new PdfArray($filters);
+            if ($hasParms) {
+                $entries['DecodeParms'] = new PdfArray($parms);
+            }
+        }
+
         return new PdfDictionary($entries);
     }
 
