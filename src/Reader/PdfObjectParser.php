@@ -263,11 +263,21 @@ final class PdfObjectParser
 
         $filters = $filter instanceof PdfArray ? $filter->getItems() : [$filter];
 
-        foreach ($filters as $f) {
+        // /DecodeParms holds one entry per filter: a dictionary for a single
+        // filter, or an array that runs parallel to the filter array.
+        $parms = $this->getDictEntry($dict, 'DecodeParms');
+        $parmsPerFilter = $parms instanceof PdfArray ? $parms->getItems() : [$parms];
+
+        foreach ($filters as $index => $f) {
             if (!$f instanceof PdfName) {
                 continue;
             }
             $data = $this->applyFilter($data, $f->getValue());
+
+            $filterParms = $parmsPerFilter[$index] ?? null;
+            if ($f->getValue() === 'FlateDecode' && $filterParms instanceof PdfDictionary) {
+                $data = (new PdfPredictorDecoder())->decode($data, $filterParms);
+            }
         }
 
         return $data;
