@@ -29,6 +29,8 @@ use PhpPdf\Reader\Exception\PdfReadException;
  */
 final class PdfObjectParser
 {
+    private const int INFLATE_CHUNK_SIZE = 8192;
+
     public function __construct(
         private readonly PdfLexer $lexer,
         private readonly ?PdfEncryptionContext $decryptionContext = null,
@@ -277,15 +279,7 @@ final class PdfObjectParser
     {
         switch ($filterName) {
             case 'FlateDecode':
-                $decoded = @gzuncompress($data);
-                if ($decoded === false) {
-                    // Try raw deflate without the zlib wrapper.
-                    $decoded = @gzinflate($data);
-                }
-                if ($decoded === false) {
-                    throw PdfReadException::streamDecodeFailed($filterName);
-                }
-                return $decoded;
+                return $this->inflate($data);
 
             case 'ASCIIHexDecode':
                 $hex = preg_replace('/\s+/', '', $data);
@@ -302,6 +296,60 @@ final class PdfObjectParser
                 // Unknown or unsupported filter: return as-is and let the caller decide.
                 return $data;
         }
+    }
+
+    /**
+     * Inflates FlateDecode data, tolerating the damage that real-world producers
+     * commonly leave behind: a wrong or missing Adler-32 checksum, a truncated
+     * end, or a missing zlib header. Like pdf.js, qpdf and poppler, it keeps
+     * whatever output was produced before the data became unreadable.
+     */
+    private function inflate(string $data): string
+    {
+        $decoded = @gzuncompress($data);
+        if ($decoded !== false) {
+            return $decoded;
+        }
+
+        // Inflate the raw deflate data, so the zlib checksum is never verified.
+        $raw = $this->hasZlibHeader($data) ? substr($data, 2) : $data;
+        $context = inflate_init(ZLIB_ENCODING_RAW) ?: throw PdfReadException::streamDecodeFailed('FlateDecode');
+        $decoded = '';
+
+        // Feed the data in chunks so the output of the chunks before a
+        // corrupt one is kept.
+        foreach (str_split($raw, self::INFLATE_CHUNK_SIZE) as $chunk) {
+            $output = @inflate_add($context, $chunk, ZLIB_SYNC_FLUSH);
+            if ($output === false) {
+                break;
+            }
+            $decoded .= $output;
+            if (inflate_get_status($context) === ZLIB_STREAM_END) {
+                break;
+            }
+        }
+
+        if ($decoded === '') {
+            throw PdfReadException::streamDecodeFailed('FlateDecode');
+        }
+
+        return $decoded;
+    }
+
+    /**
+     * Checks the two-byte zlib header (RFC 1950): deflate compression method
+     * and a header checksum that is a multiple of 31.
+     */
+    private function hasZlibHeader(string $data): bool
+    {
+        if (strlen($data) < 2) {
+            return false;
+        }
+
+        $cmf = ord($data[0]);
+        $flg = ord($data[1]);
+
+        return ($cmf & 0x0F) === 8 && (($cmf << 8) | $flg) % 31 === 0;
     }
 
     private function decodeAscii85(string $data): string
