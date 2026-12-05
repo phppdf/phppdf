@@ -18,6 +18,7 @@ use PhpPdf\Object\PdfString;
 use PhpPdf\Reader\Exception\PdfReadException;
 use PhpPdf\Reader\PdfLexer;
 use PhpPdf\Reader\PdfObjectParser;
+use PhpPdf\Reader\PdfPredictorDecoder;
 use PhpPdf\Reader\PdfToken;
 use PhpPdf\Reader\PdfXRefTable;
 use PhpPdf\Serialization\PdfStreamSerializer;
@@ -43,6 +44,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(PdfString::class)]
 #[UsesClass(PdfLexer::class)]
 #[UsesClass(PdfObjectParser::class)]
+#[UsesClass(PdfPredictorDecoder::class)]
 #[UsesClass(PdfToken::class)]
 #[UsesClass(PdfStreamSerializer::class)]
 final class ParseXRefStreamTest extends TestCase
@@ -64,6 +66,47 @@ final class ParseXRefStreamTest extends TestCase
         self::assertArrayHasKey('offset', $entry);
         self::assertSame($off1, $entry['offset'] ?? null);
         self::assertInstanceOf(PdfDictionary::class, $trailer);
+    }
+
+    #[Test]
+    public function parsesXRefStreamWithPngPredictor(): void
+    {
+        // Arrange — most PDF producers write xref streams with /Predictor 12
+        $header = "%PDF-1.5\n";
+        $off1 = strlen($header);
+        $body = "1 0 obj\n<< /Type /Catalog >>\nendobj\n";
+        $xrefOffset = strlen($header) + strlen($body);
+
+        $rows = [
+            pack('C', 0) . pack('N', 0) . pack('n', 65535),
+            pack('C', 1) . pack('N', $off1) . pack('n', 0),
+            pack('C', 1) . pack('N', $xrefOffset) . pack('n', 0),
+        ];
+        $predicted = '';
+        $previous = str_repeat("\x00", 7);
+        foreach ($rows as $row) {
+            // PNG Up filter: each byte minus the byte above it.
+            $predicted .= "\x02";
+            for ($i = 0; $i < 7; $i++) {
+                $predicted .= chr((ord($row[$i]) - ord($previous[$i])) & 0xFF);
+            }
+            $previous = $row;
+        }
+        $compressed = gzcompress($predicted);
+        self::assertNotFalse($compressed);
+
+        $body .= "2 0 obj\n"
+               . '<< /Type /XRef /Size 3 /W [1 4 2] /Root 1 0 R /Length ' . strlen($compressed)
+               . " /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >> >>\n"
+               . "stream\n" . $compressed . "\nendstream\nendobj\n";
+        $content = $header . $body . "startxref\n{$xrefOffset}\n%%EOF\n";
+
+        // Act
+        [$xref] = (new PdfXRefTable(PdfLexer::fromString($content)))->parse($xrefOffset);
+
+        // Assert
+        self::assertSame(['offset' => $off1, 'generation' => 0, 'type' => 'n'], $xref[1] ?? null);
+        self::assertSame(['offset' => $xrefOffset, 'generation' => 0, 'type' => 'n'], $xref[2] ?? null);
     }
 
     #[Test]
