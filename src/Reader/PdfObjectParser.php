@@ -13,6 +13,7 @@ use PhpPdf\Object\PdfInteger;
 use PhpPdf\Object\PdfName;
 use PhpPdf\Object\PdfNull;
 use PhpPdf\Object\PdfObject;
+use PhpPdf\Object\PdfObjectSource;
 use PhpPdf\Object\PdfRawStreamData;
 use PhpPdf\Object\PdfReal;
 use PhpPdf\Object\PdfStream;
@@ -34,6 +35,7 @@ final class PdfObjectParser
         private readonly ?PdfEncryptionContext $decryptionContext = null,
         private readonly int $objectNumber = 0,
         private readonly int $generationNumber = 0,
+        private readonly ?PdfObjectSource $objectSource = null,
     ) {
     }
 
@@ -221,8 +223,49 @@ final class PdfObjectParser
         if ($val instanceof PdfInteger) {
             return $val->getValue();
         }
-        // Indirect reference to length: can't resolve here, use fallback.
+        if ($val instanceof PdfIndirectReference) {
+            return $this->resolveStreamLength($val);
+        }
         return 0;
+    }
+
+    /**
+     * Resolves an indirect /Length (common in incrementally written PDFs)
+     * through the object source. Returns 0, so the caller falls back to
+     * scanning for 'endstream', when the length cannot be resolved.
+     */
+    private function resolveStreamLength(PdfIndirectReference $reference): int
+    {
+        if ($this->objectSource === null) {
+            return 0;
+        }
+
+        // Loading the length object may move the shared lexer: restore it.
+        $position = $this->lexer->position();
+        try {
+            $length = $this->objectSource->getObject($reference);
+        } catch (PdfReadException) {
+            return 0;
+        } finally {
+            $this->lexer->seekTo($position);
+        }
+
+        return $length instanceof PdfInteger && $length->getValue() > 0 ? $length->getValue() : 0;
+    }
+
+    /**
+     * Strips the single end-of-line marker that precedes 'endstream'. Only one
+     * is removed: binary stream data may itself end in CR or LF bytes.
+     */
+    private function stripEndOfLine(string $data): string
+    {
+        if (str_ends_with($data, "\r\n")) {
+            return substr($data, 0, -2);
+        }
+        if (str_ends_with($data, "\n") || str_ends_with($data, "\r")) {
+            return substr($data, 0, -1);
+        }
+        return $data;
     }
 
     private function readStreamContent(int $length): string
@@ -232,7 +275,7 @@ final class PdfObjectParser
         }
 
         // Fallback: scan byte-by-byte until 'endstream'.
-        // This is slow but handles the rare case of an indirect /Length reference.
+        // This is slow but handles a missing or unresolvable /Length.
         $data = '';
         $marker = 'endstream';
         $markerLen = strlen($marker);
@@ -244,7 +287,7 @@ final class PdfObjectParser
             }
             $data .= $byte;
             if (str_ends_with($data, $marker)) {
-                $data = rtrim(substr($data, 0, -$markerLen), "\r\n");
+                $data = $this->stripEndOfLine(substr($data, 0, -$markerLen));
                 // Push a synthetic token so the caller's readToken() still sees 'endstream'.
                 $this->lexer->pushToken(new PdfToken(PdfTokenType::Keyword, 'endstream'));
                 break;

@@ -18,6 +18,7 @@ use PHPUnit\Framework\TestCase;
 #[CoversMethod(PdfReadException::class, 'unexpectedToken')]
 #[CoversMethod(PdfReadException::class, 'unexpectedEndOfFile')]
 #[CoversMethod(PdfReadException::class, 'objectNotFound')]
+#[CoversMethod(PdfReadException::class, 'circularReference')]
 #[CoversMethod(PdfReadException::class, 'streamDecodeFailed')]
 #[CoversMethod(PdfReadException::class, 'xrefStreamNotSupported')]
 #[CoversMethod(PdfReadException::class, 'pageIndexOutOfBounds')]
@@ -94,6 +95,16 @@ final class FactoryMethodsTest extends TestCase
     {
         // Arrange / Act
         $exception = PdfReadException::objectNotFound(42);
+
+        // Assert
+        self::assertStringContainsString('42', $exception->getMessage());
+    }
+
+    #[Test]
+    public function circularReferenceContainsObjectNumber(): void
+    {
+        // Arrange / Act
+        $exception = PdfReadException::circularReference(42);
 
         // Assert
         self::assertStringContainsString('42', $exception->getMessage());

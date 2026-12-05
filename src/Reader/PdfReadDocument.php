@@ -35,6 +35,9 @@ final class PdfReadDocument implements PdfObjectSource
     /** @var array<int, \PhpPdf\Object\PdfObject> */
     private array $cache = [];
 
+    /** @var array<int, true> Objects being parsed right now, to detect reference cycles */
+    private array $loading = [];
+
     /** @var array<int, array<int, \PhpPdf\Object\PdfObject>> Parsed object streams: keyed by ObjStm object number, then by index */
     private array $objStreamCache = [];
 
@@ -188,11 +191,29 @@ final class PdfReadDocument implements PdfObjectSource
             return new PdfNull();
         }
 
+        // A stream whose /Length refers back to an object that is still being
+        // parsed would otherwise recurse until the process runs out of memory.
+        if (isset($this->loading[$objectNumber])) {
+            throw PdfReadException::circularReference($objectNumber);
+        }
+
         $offset = $entry['offset'] ?? 0;
         $this->lexer->seekTo($offset);
 
-        $parser = new PdfObjectParser($this->lexer, $this->decryptionContext, $objectNumber, $entry['generation'] ?? 0);
-        $result = $parser->parseIndirectObject();
+        $parser = new PdfObjectParser(
+            $this->lexer,
+            $this->decryptionContext,
+            $objectNumber,
+            $entry['generation'] ?? 0,
+            $this,
+        );
+
+        $this->loading[$objectNumber] = true;
+        try {
+            $result = $parser->parseIndirectObject();
+        } finally {
+            unset($this->loading[$objectNumber]);
+        }
 
         if ($result === null) {
             return new PdfNull();
