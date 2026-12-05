@@ -43,6 +43,11 @@ final class PdfReadException extends RuntimeException
         return new self("PDF object {$objectNumber} not found in cross-reference table");
     }
 
+    public static function circularReference(int $objectNumber): self
+    {
+        return new self("PDF object {$objectNumber} refers to itself while it is being parsed");
+    }
+
     public static function streamDecodeFailed(string $filter): self
     {
         return new self("Failed to decode PDF stream with filter: {$filter}");

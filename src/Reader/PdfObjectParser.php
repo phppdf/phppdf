@@ -13,6 +13,7 @@ use PhpPdf\Object\PdfInteger;
 use PhpPdf\Object\PdfName;
 use PhpPdf\Object\PdfNull;
 use PhpPdf\Object\PdfObject;
+use PhpPdf\Object\PdfObjectSource;
 use PhpPdf\Object\PdfRawStreamData;
 use PhpPdf\Object\PdfReal;
 use PhpPdf\Object\PdfStream;
@@ -31,11 +32,14 @@ use PhpPdf\Reader\Exception\PdfReadException;
  */
 final class PdfObjectParser
 {
+    private const int INFLATE_CHUNK_SIZE = 8192;
+
     public function __construct(
         private readonly PdfLexer $lexer,
         private readonly ?PdfEncryptionContext $decryptionContext = null,
         private readonly int $objectNumber = 0,
         private readonly int $generationNumber = 0,
+        private readonly ?PdfObjectSource $objectSource = null,
     ) {
     }
 
@@ -224,8 +228,49 @@ final class PdfObjectParser
         if ($val instanceof PdfInteger) {
             return $val->getValue();
         }
-        // Indirect reference to length: can't resolve here, use fallback.
+        if ($val instanceof PdfIndirectReference) {
+            return $this->resolveStreamLength($val);
+        }
         return 0;
+    }
+
+    /**
+     * Resolves an indirect /Length (common in incrementally written PDFs)
+     * through the object source. Returns 0, so the caller falls back to
+     * scanning for 'endstream', when the length cannot be resolved.
+     */
+    private function resolveStreamLength(PdfIndirectReference $reference): int
+    {
+        if ($this->objectSource === null) {
+            return 0;
+        }
+
+        // Loading the length object may move the shared lexer: restore it.
+        $position = $this->lexer->position();
+        try {
+            $length = $this->objectSource->getObject($reference);
+        } catch (PdfReadException) {
+            return 0;
+        } finally {
+            $this->lexer->seekTo($position);
+        }
+
+        return $length instanceof PdfInteger && $length->getValue() > 0 ? $length->getValue() : 0;
+    }
+
+    /**
+     * Strips the single end-of-line marker that precedes 'endstream'. Only one
+     * is removed: binary stream data may itself end in CR or LF bytes.
+     */
+    private function stripEndOfLine(string $data): string
+    {
+        if (str_ends_with($data, "\r\n")) {
+            return substr($data, 0, -2);
+        }
+        if (str_ends_with($data, "\n") || str_ends_with($data, "\r")) {
+            return substr($data, 0, -1);
+        }
+        return $data;
     }
 
     private function readStreamContent(int $length): string
@@ -235,7 +280,7 @@ final class PdfObjectParser
         }
 
         // Fallback: scan byte-by-byte until 'endstream'.
-        // This is slow but handles the rare case of an indirect /Length reference.
+        // This is slow but handles a missing or unresolvable /Length.
         $data = '';
         $marker = 'endstream';
         $markerLen = strlen($marker);
@@ -247,7 +292,7 @@ final class PdfObjectParser
             }
             $data .= $byte;
             if (str_ends_with($data, $marker)) {
-                $data = rtrim(substr($data, 0, -$markerLen), "\r\n");
+                $data = $this->stripEndOfLine(substr($data, 0, -$markerLen));
                 // Push a synthetic token so the caller's readToken() still sees 'endstream'.
                 $this->lexer->pushToken(new PdfToken(PdfTokenType::Keyword, 'endstream'));
                 break;
@@ -316,15 +361,7 @@ final class PdfObjectParser
     {
         switch ($filterName) {
             case 'FlateDecode':
-                $decoded = @gzuncompress($data);
-                if ($decoded === false) {
-                    // Try raw deflate without the zlib wrapper.
-                    $decoded = @gzinflate($data);
-                }
-                if ($decoded === false) {
-                    throw PdfReadException::streamDecodeFailed($filterName);
-                }
-                return $decoded;
+                return $this->inflate($data);
 
             case 'ASCIIHexDecode':
                 $hex = preg_replace('/\s+/', '', $data);
@@ -340,6 +377,60 @@ final class PdfObjectParser
             default:
                 return null;
         }
+    }
+
+    /**
+     * Inflates FlateDecode data, tolerating the damage that real-world producers
+     * commonly leave behind: a wrong or missing Adler-32 checksum, a truncated
+     * end, or a missing zlib header. Like pdf.js, qpdf and poppler, it keeps
+     * whatever output was produced before the data became unreadable.
+     */
+    private function inflate(string $data): string
+    {
+        $decoded = @gzuncompress($data);
+        if ($decoded !== false) {
+            return $decoded;
+        }
+
+        // Inflate the raw deflate data, so the zlib checksum is never verified.
+        $raw = $this->hasZlibHeader($data) ? substr($data, 2) : $data;
+        $context = inflate_init(ZLIB_ENCODING_RAW) ?: throw PdfReadException::streamDecodeFailed('FlateDecode');
+        $decoded = '';
+
+        // Feed the data in chunks so the output of the chunks before a
+        // corrupt one is kept.
+        foreach (str_split($raw, self::INFLATE_CHUNK_SIZE) as $chunk) {
+            $output = @inflate_add($context, $chunk, ZLIB_SYNC_FLUSH);
+            if ($output === false) {
+                break;
+            }
+            $decoded .= $output;
+            if (inflate_get_status($context) === ZLIB_STREAM_END) {
+                break;
+            }
+        }
+
+        if ($decoded === '') {
+            throw PdfReadException::streamDecodeFailed('FlateDecode');
+        }
+
+        return $decoded;
+    }
+
+    /**
+     * Checks the two-byte zlib header (RFC 1950): deflate compression method
+     * and a header checksum that is a multiple of 31.
+     */
+    private function hasZlibHeader(string $data): bool
+    {
+        if (strlen($data) < 2) {
+            return false;
+        }
+
+        $cmf = ord($data[0]);
+        $flg = ord($data[1]);
+
+        return ($cmf & 0x0F) === 8 && (($cmf << 8) | $flg) % 31 === 0;
     }
 
     private function decodeAscii85(string $data): string
