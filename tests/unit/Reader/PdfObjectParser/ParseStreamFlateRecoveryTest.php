@@ -112,6 +112,46 @@ final class ParseStreamFlateRecoveryTest extends TestCase
     }
 
     #[Test]
+    public function decodesEmptyStreamWithoutDeflateBlock(): void
+    {
+        // Arrange
+        // A zlib header followed directly by the Adler-32 of an empty string.
+        $compressed = "\x78\x9C\x00\x00\x00\x01";
+
+        // Act
+        $decoded = self::parseFlateStream($compressed);
+
+        // Assert
+        self::assertSame('', $decoded);
+    }
+
+    #[Test]
+    public function decodesEmptyStreamWithMissingChecksum(): void
+    {
+        // Arrange
+        $compressed = substr(self::zlib(''), 0, -4);
+
+        // Act
+        $decoded = self::parseFlateStream($compressed);
+
+        // Assert
+        self::assertSame('', $decoded);
+    }
+
+    #[Test]
+    public function throwsOnMissingDeflateBlockWithOtherChecksum(): void
+    {
+        // Arrange
+        $compressed = "\x78\x9C\x00\x00\x00\x02";
+
+        // Assert
+        $this->expectException(PdfReadException::class);
+
+        // Act
+        self::parseFlateStream($compressed);
+    }
+
+    #[Test]
     public function throwsWhenNothingCanBeDecoded(): void
     {
         // Arrange

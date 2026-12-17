@@ -387,6 +387,12 @@ final class PdfObjectParser
      */
     private function inflate(string $data): string
     {
+        // Some PDF producers omit the empty deflate block and write only the
+        // zlib header and the Adler-32 checksum of an empty string.
+        if (strlen($data) === 6 && $this->hasZlibHeader($data) && substr($data, 2) === "\x00\x00\x00\x01") {
+            return '';
+        }
+
         $decoded = @gzuncompress($data);
         if ($decoded !== false) {
             return $decoded;
@@ -410,7 +416,8 @@ final class PdfObjectParser
             }
         }
 
-        if ($decoded === '') {
+        // A stream that reached its end without output is empty, not damaged.
+        if ($decoded === '' && inflate_get_status($context) !== ZLIB_STREAM_END) {
             throw PdfReadException::streamDecodeFailed('FlateDecode');
         }
 
