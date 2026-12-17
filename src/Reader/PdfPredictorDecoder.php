@@ -14,6 +14,8 @@ use PhpPdf\Reader\Exception\PdfReadException;
  *
  * Cross-reference streams and object streams almost always use a PNG
  * predictor, and many images do too.
+ *
+ * @internal Applied by PdfObjectParser; not part of the public API.
  */
 final class PdfPredictorDecoder
 {
